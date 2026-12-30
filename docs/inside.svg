@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" role="img" aria-labelledby="t d" font-family="'Segoe UI', system-ui, -apple-system, Helvetica, Arial, sans-serif">
+  <title id="t">The four parts of SafeSpace</title>
+  <desc id="d">The main window starts a controller. The controller creates the private desktop, starts the bar on it and runs the live check. A separate rescue process brings the normal desktop back if the controller stops.</desc>
+  <rect width="1200" height="560" rx="18" fill="#0a0e15"/>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#3de4ba"/></marker><marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9aa7b8"/></marker></defs>
+
+  <g stroke-width="2">
+    <rect x="40" y="60" width="300" height="180" rx="14" fill="#111820" stroke="#2c3846"/>
+    <rect x="450" y="60" width="300" height="180" rx="14" fill="#1a2430" stroke="#f0a94a"/>
+    <rect x="860" y="60" width="300" height="180" rx="14" fill="#0f1d20" stroke="#3de4ba"/>
+    <rect x="450" y="340" width="300" height="180" rx="14" fill="#111820" stroke="#9aa7b8"/>
+    <rect x="860" y="340" width="300" height="180" rx="14" fill="#0f1d20" stroke="#28594f"/>
+  </g>
+  <g font-size="22" font-weight="600">
+    <text x="66" y="104" fill="#e9eef5">Main window</text><text x="476" y="104" fill="#f0a94a">Controller</text><text x="886" y="104" fill="#3de4ba">Private bar</text><text x="476" y="384" fill="#e9eef5">Rescue</text><text x="886" y="384" fill="#e9eef5">Your private apps</text>
+  </g>
+  <g font-size="16" fill="#b6c1cf">
+    <text x="66" y="138">Closes and reopens apps</text><text x="66" y="163">Holds your choices</text><text x="66" y="188">No admin rights</text>
+    <text x="476" y="138">Creates the private desktop</text><text x="476" y="163">Runs the live check</text><text x="476" y="188">Holds the traffic blocks</text><text x="476" y="213">Admin rights, no window</text>
+    <text x="886" y="138">Opens apps and files</text><text x="886" y="163">Shows the status light</text><text x="886" y="188">Clears the clipboard</text><text x="886" y="213">Admin group switched off</text>
+    <text x="476" y="418">Watches the controller</text><text x="476" y="443">Listens for the shortcut keys</text><text x="476" y="468">Brings the normal desktop</text><text x="476" y="493">back if something fails</text>
+    <text x="886" y="418">Started from the bar</text><text x="886" y="443">Closed when you leave</text><text x="886" y="468">Checked every 2 seconds</text>
+  </g>
+  <g stroke-width="3" fill="none">
+    <path d="M340 150H444" stroke="#3de4ba" marker-end="url(#a)"/><path d="M750 150H854" stroke="#3de4ba" marker-end="url(#a)"/><path d="M1010 240V334" stroke="#3de4ba" marker-end="url(#a)"/>
+    <path d="M600 334V246" stroke="#9aa7b8" stroke-dasharray="6 7" marker-end="url(#b)"/>
+  </g>
+  <g font-size="15" fill="#9aa7b8" text-anchor="middle"><text x="392" y="136">starts</text><text x="802" y="136">starts</text><text x="1042" y="293">opens</text><text x="640" y="295">watches</text></g>
+  <g font-size="16" fill="#b6c1cf"><text x="40" y="384" fill="#3de4ba" font-weight="600">Why so many parts?</text><text x="40" y="414">If one part crashes or freezes,</text><text x="40" y="438">another is meant to bring your</text><text x="40" y="462">normal desktop and apps back.</text></g>
+</svg>
