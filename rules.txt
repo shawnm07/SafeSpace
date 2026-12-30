@@ -1,0 +1,9 @@
+# Optional. SafeSpace works without this file, and ignores names that aren't on this PC.
+# Use the name shown in Task Manager > Details, without ".exe". Remove the # to use a line.
+#   keep:  leave it unticked (you can still tick apps that run as admin)
+#   close: tick it by default (never forced if it has an open window)
+#   ai:    treat it as an AI tool
+
+# keep: ExampleHardwareTool
+# close: ExampleMacroApp
+# ai: ExampleAssistant

@@ -1,0 +1,9 @@
+# Built locally by build.cmd
+*.exe
+*.pdb
+# Settings and logs SafeSpace may write beside itself on a USB drive
+SafeSpace Data/
+*.dat
+*.log
+*.txt
+!rules.txt
