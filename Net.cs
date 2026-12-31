@@ -16,7 +16,8 @@ namespace SafeSpace
 {
     class NetBlock : IDisposable
     {
-        public const int Off = 0, Internet = 1, Local = 2, Both = 3, WholePc = 4; // added together
+        // added together. Others: everything except the private apps
+        public const int Off = 0, Internet = 1, Local = 2, Both = 3, WholePc = 4, Others = 8;
         [StructLayout(LayoutKind.Sequential)]
         struct Blob
         {
@@ -131,10 +132,12 @@ namespace SafeSpace
             Flags = new Guid("632ce23b-5167-435c-86d7-e903684aa80c"),
             Address = new Guid("b235ae9a-1d64-49b8-a44c-5ff3d9095045"),
             Port = new Guid("c35a604d-d22b-4e1a-91b4-68f674ee674b"),
-            Protocol = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
-        const int UInt8 = 1, UInt16 = 2, UInt32 = 3, BlobType = 12, V4Mask = 0x100, V6Mask = 0x101, Equal = 0,
-            NoneSet = 8, Loopback = 1, Block_ = 0x1001, Permit_ = 0x1002, HardBlock = 8;
-        const int Low = 5, Exception_ = 10, Top = 15; // which rule wins when several fit
+            Protocol = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7"),
+            User = new Guid("af043a0a-b34d-4f86-979c-c90371af6e66");
+        const int UInt8 = 1, UInt16 = 2, UInt32 = 3, BlobType = 12, RulesType = 14, V4Mask = 0x100, V6Mask = 0x101,
+            Equal = 0, NoneSet = 8, Loopback = 1, Block_ = 0x1001, Permit_ = 0x1002, HardBlock = 8;
+        // which rule wins when several fit
+        const int Low = 5, Exception_ = 10, Narrow = 11, Marked = 12, Service = 13, Top = 15;
         IntPtr engine;
         readonly int mode;
         readonly Guid sub = Guid.NewGuid();
@@ -152,7 +155,7 @@ namespace SafeSpace
 
         public NetBlock(int mode)
         {
-            this.mode = mode;
+            this.mode = mode = Clean(mode);
             var s = new Session
             {
                 flags = 1,
@@ -175,7 +178,9 @@ namespace SafeSpace
                 Ok(FwpmSubLayerAdd0(engine, ref l, IntPtr.Zero), "layer");
                 foreach (var n in Nearby())
                     (n.Key.AddressFamily == AddressFamily.InterNetwork ? near4 : near6).Add(Range(n.Key, n.Value));
-                if ((mode & WholePc) != 0)
+                if ((mode & Others) != 0)
+                    Together(OnlyPrivate);
+                else if ((mode & WholePc) != 0)
                     Together(delegate
                     {
                         Rules(new List<Condition>(), true);
@@ -365,6 +370,7 @@ namespace SafeSpace
                     six = true
                 }
             }
+
             )
                 foreach (var l in set.layers)
                 {
@@ -401,6 +407,116 @@ namespace SafeSpace
                     Add(l, Block_, Low, new Condition[0]);
         }
 
+        // Blocking the private apps' internet and keeping only them online can't both be meant. The stricter one wins.
+        public static int Clean(int mode)
+        {
+            if ((mode & Others) != 0 && (mode & Internet) != 0)
+                mode = (mode & ~Others) | WholePc;
+            if ((mode & Others) != 0)
+                mode &= ~WholePc;
+            return (mode & (Both | Others)) == 0 ? Off : mode;
+        }
+
+        // ---------- only the private apps stay online ----------
+        // Private apps carry a mark: the "LOCAL" group, which every program of a signed-in user has, is switched off
+        // for them (see Room.LimitedToken).
+        // So the same browser can be online on the private desktop and offline on the normal one.
+        public const string MarkSid = "S-1-2-0";
+        static readonly string Me = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string text, int version, out IntPtr sd,
+            out int size);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr p);
+        Condition Whose(string owner, params string[] allowed)
+        {
+            IntPtr sd;
+            int size;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptor("O:" + owner + "G:" + owner + "D:"
+                + string.Concat(allowed.Select(a => "(A;;CC;;;" + a + ")")), 1, out sd, out size))
+                throw new InvalidOperationException("whose");
+            var copy = Hold(size);
+            var raw = new byte[size];
+            Marshal.Copy(sd, raw, 0, size);
+            Marshal.Copy(raw, 0, copy, size);
+            LocalFree(sd);
+            var blob = Hold(Marshal.SizeOf(typeof(Blob)));
+            Marshal.StructureToPtr(new Blob { size = size, data = copy }, blob, false);
+            return new Condition
+            {
+                field = User,
+                match = Equal,
+                value = new Value
+                {
+                    type = RulesType,
+                    data = blob
+                }
+            };
+        }
+
+        void OnlyPrivate()
+        {
+            var normal = Whose("BA", MarkSid, "BA"); // has the mark's group switched on, or admin rights
+            var services = new List<string>();
+            foreach (var n in new[]
+            {
+                "Dnscache",
+                "Dhcp"
+            }
+
+            )
+                try
+                {
+                    services.Add(new System.Security.Principal.NTAccount("NT SERVICE",
+                        n).Translate(typeof(System.Security.Principal.SecurityIdentifier)).Value);
+                }
+                catch (Exception)
+                {
+                }
+
+            foreach (var six in new[]
+            {
+                false,
+                true
+            }
+
+            )
+                foreach (var l in six ? V6 : V4)
+                {
+                    Add(l, Block_, Low, new[] { NotSelf });
+                    Add(l, Block_, Marked, new[] { NotSelf, normal });
+                    // Windows' own name lookup and address services, and the messages IPv6 needs to work at all on the
+                    // local network.
+                    if (services.Count > 0)
+                        Add(l, Permit_, Service, new[] { Whose("BA", services.ToArray()) });
+                    if (six)
+                        Add(l, Permit_, Service,
+                            new[] { new Condition { field = Protocol, match = Equal,
+                            value = new Value { type = UInt8, data = (IntPtr)58 } } }.Concat(near6));
+                }
+
+            foreach (var l in Passing)
+                Add(l, Block_, Low, new Condition[0]);
+        }
+
+        void Allow(Condition app)
+        {
+            var mine = Whose(Me, Me);
+            foreach (var six in new[]
+            {
+                false,
+                true
+            }
+
+            )
+                foreach (var l in six ? V6 : V4)
+                {
+                    Add(l, Permit_, Exception_, new[] { app, mine });
+                    if ((mode & Local) != 0)
+                        Add(l, Block_, Narrow, new[] { app, mine }.Concat(six ? near6 : near4));
+                }
+        }
+
         // After a threat: everything on this PC, whatever was chosen.
         public void BlockPc()
         {
@@ -419,10 +535,13 @@ namespace SafeSpace
             }
         }
 
-        // One program. Local traffic includes talking to other programs on this PC, which could pass things on.
-        public void BlockApp(string path)
+        // One private program: cut off, or let through when only private apps stay online. Local traffic includes
+        // talking to other programs on
+        // this PC, which could pass things on. SafeSpace itself never needs to be online.
+        public void Apply(string path)
         {
-            if (path == null)
+            if (path == null || ((mode & Others) != 0
+                && string.Equals(path, Drive.Exe, StringComparison.OrdinalIgnoreCase)))
                 return;
             lock (gate)
             {
@@ -432,22 +551,22 @@ namespace SafeSpace
                 try
                 {
                     Ok(FwpmGetAppIdFromFileName0(path, out id), "name");
-                    var who = new List<Condition>
+                    var app = new Condition
                     {
-                        new Condition
+                        field = AppId,
+                        match = Equal,
+                        value = new Value
                         {
-                            field = AppId,
-                            match = Equal,
-                            value = new Value
-                            {
-                                type = BlobType,
-                                data = id
-                            }
+                            type = BlobType,
+                            data = id
                         }
                     };
                     Together(delegate
                     {
-                        Rules(who, false);
+                        if ((mode & Others) != 0)
+                            Allow(app);
+                        else
+                            Rules(new List<Condition> { app }, false);
                     });
                     done.Add(path);
                     failed.Remove(path);
@@ -489,19 +608,25 @@ namespace SafeSpace
         // ---------- words ----------
         public static string Short(int cut)
         {
-            return ((cut & Both) == Both ? "Offline" : (cut & Internet) != 0 ? "No internet" : "No local network")
+            return (cut & Others) != 0 ? "Only private apps online"
+                : ((cut & Both) == Both ? "Offline" : (cut & Internet) != 0 ? "No internet" : "No local network")
                 + ((cut & WholePc) != 0 ? ": whole PC" : ": private apps");
         }
 
         public static string Text(int cut)
         {
+            if ((cut & Others) != 0)
+                return "While the private desktop is open, only apps you open there can use the internet"
+                    + ((cut & Local) != 0 ? ", and they can't reach your home network or other programs on this PC"
+                    : "") + (". Everything on your normal desktop is offline, even while the private desktop is "
+                    + "minimized. Calls, downloads or sync may pause.\n\nWindows still looks up website names for "
+                    + "other programs. Malware made to get around SafeSpace could still get online.");
             string what = (cut & Both) == Both ? "the internet, your home network or other programs on this PC"
                 : (cut & Internet) != 0 ? "the internet" : "other programs on this PC or devices on your home network";
             bool pc = (cut & WholePc) != 0;
             return (pc ? "Until you leave, nothing on this PC can reach "
                 + ((cut & Both) == Both ? "the internet or your home network" : (cut & Internet) != 0 ? "the internet"
-                : "devices on your home network")
-                + (", or be reached from there. Calls, downloads or sync may "
+                : "devices on your home network") + (", or be reached from there. Calls, downloads or sync may "
                 + "pause.\n\nApps on the private desktop can't reach ") + what + "."
                 : "Apps opened here can't reach " + what
                 + ", or be reached from there. A copy of the same app on your normal desktop is blocked too.")

@@ -39,6 +39,10 @@ namespace SafeSpace
         static extern int GetMessage(out MSG m, IntPtr h, uint a, uint b);
         [DllImport("user32.dll")]
         static extern bool PostThreadMessage(uint t, uint m, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")]
+        static extern bool TranslateMessage(ref MSG m);
+        [DllImport("user32.dll")]
+        static extern IntPtr DispatchMessage(ref MSG m);
         [DllImport("kernel32.dll")]
         static extern uint GetCurrentThreadId();
         [DllImport("kernel32.dll")]
@@ -146,28 +150,54 @@ namespace SafeSpace
             {
                 // The key combination only works on the desktop its thread belongs to, so this one lives on the private
                 // desktop.
-                if (desk == IntPtr.Zero || !SetThreadDesktop(desk) || !RegisterHotKey(IntPtr.Zero, 1, 0x4007, 0x51))
+                if (desk == IntPtr.Zero || !SetThreadDesktop(desk))
                     return;
-                keys = GetCurrentThreadId();
+                Mon.TruePixels(); // so the sheet covers every monitor
+                bool hot = RegisterHotKey(IntPtr.Zero, 1, 0x4007, 0x51);
+                if (hot)
+                    keys = GetCurrentThreadId();
+                // This process outlives a bar that crashes, so the sheet that keeps recorders out is here too.
+                Shade shade = null;
                 try
                 {
-                    using (var ready = Open("Keys", a[1]))
-                        ready.Set();
+                    shade = new Shade();
+                    shade.Show();
                 }
-                catch
+                catch (Exception)
                 {
                 }
 
+                if (hot)
+                    try
+                    {
+                        using (var ready = Open("Keys", a[1]))
+                            ready.Set();
+                    }
+                    catch
+                    {
+                    }
+
                 MSG m;
                 while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0)
-                    if (m.m == 0x312)
+                    if (m.m != 0x312 || m.h != IntPtr.Zero)
+                    {
+                        TranslateMessage(ref m);
+                        try
+                        {
+                            DispatchMessage(ref m);
+                        }
+                        catch (Exception)
+                        {
+                        }
+                    }
+                    else
                     {
                         Room.ShowNormal();
                         if (panic != null)
                             panic.Set();
                     }
             });
-            k.SetApartmentState(ApartmentState.MTA);
+            k.SetApartmentState(ApartmentState.STA);
             k.IsBackground = true;
             k.Start();
             int quiet = 0;
@@ -181,8 +211,8 @@ namespace SafeSpace
                     bool alive = pulse != null && pulse.WaitOne(500);
                     if (pulse == null)
                         Thread.Sleep(500);
-                    if (alive || pulse == null || Room.InputDesktop() != a[3])
-                        quiet = 0; // only its own private desktop counts
+                    if (alive || pulse == null || (Room.InputDesktop() != a[3] && !Room.Lit("Away", a[1])))
+                        quiet = 0; // only its own private desktop counts, also while it's minimized
                     else if (++quiet > limit)
                     {
                         Home(10);

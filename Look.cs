@@ -60,6 +60,16 @@ namespace SafeSpace
             return p;
         }
 
+        // Leaves a window out of screenshots and recordings, even ones made with admin rights. Only possible for
+        // SafeSpace's own windows.
+        [DllImport("user32.dll")]
+        static extern bool SetWindowDisplayAffinity(IntPtr h, uint how);
+        public static void NoCapture(Form f)
+        {
+            if (!SetWindowDisplayAffinity(f.Handle, 0x11))
+                SetWindowDisplayAffinity(f.Handle, 1);
+        } // older Windows can only show it black
+
         public static Color Mix(Color a, Color b, float t)
         {
             return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t),
@@ -85,6 +95,7 @@ namespace SafeSpace
                 {
                     LineJoin = LineJoin.Round
                 }
+
                 )
                     g.DrawPath(n, p);
             }
@@ -99,6 +110,7 @@ namespace SafeSpace
                 StartCap = LineCap.Round,
                 EndCap = LineCap.Round
             }
+
             )
             {
                 var arc = new RectangleF(r.X + w * .4f, r.Y + h * .32f - up, w * .2f, h * .2f);
@@ -392,6 +404,7 @@ namespace SafeSpace
                             EndCap = LineCap.Round,
                             LineJoin = LineJoin.Round
                         }
+
                         )
                             g.DrawLines(n, new[] { new PointF(box.X + s * .26f, box.Y + s * .52f),
                                 new PointF(box.X + s * .44f, box.Y + s * .69f),
@@ -412,7 +425,7 @@ namespace SafeSpace
     // Message box in the same style. Returns true for the main button.
     class Ask : Form
     {
-        Ask(string title, string text, string yes, string no)
+        Ask(string title, string text, string[] choices)
         {
             Text = title;
             Font = new Font("Segoe UI", 9.75f);
@@ -446,6 +459,7 @@ namespace SafeSpace
                 Margin = new Padding(0),
                 WrapContents = false
             };
+            string yes = choices[0], no = choices.Length > 1 ? choices[choices.Length - 1] : null;
             var y = new Pill(yes, true)
             {
                 DialogResult = DialogResult.OK
@@ -453,6 +467,8 @@ namespace SafeSpace
             row.Controls.Add(y);
             AcceptButton = y;
             CancelButton = y;
+            if (choices.Length > 2)
+                row.Controls.Add(new Pill(choices[1], false) { DialogResult = DialogResult.Yes });
             if (no != null)
             {
                 var n = new Pill(no, false)
@@ -475,12 +491,21 @@ namespace SafeSpace
 
         public static bool Show(IWin32Window owner, string title, string text, string yes, string no)
         {
-            using (var f = new Ask(title, text, yes, no))
+            return (no == null ? Pick(owner, title, text, yes) : Pick(owner, title, text, yes, no)) == 0;
+        }
+
+        // Up to three choices, the last one being the way out. Returns which one it was.
+        public static int Pick(IWin32Window owner, string title, string text, params string[] choices)
+        {
+            using (var f = new Ask(title, text, choices))
             {
                 f.TopMost = owner == null || (owner is Form && ((Form)owner).TopMost);
                 f.StartPosition = owner == null
                     || owner is Bar ? FormStartPosition.CenterScreen : FormStartPosition.CenterParent;
-                return f.ShowDialog(owner) == DialogResult.OK;
+                if (owner is Bar)
+                    Frame.Center(f);
+                var r = f.ShowDialog(owner);
+                return r == DialogResult.OK ? 0 : r == DialogResult.Yes ? 1 : choices.Length - 1;
             }
         }
 
@@ -490,30 +515,42 @@ namespace SafeSpace
         }
     }
 
-    // Fills the private desktop behind everything else.
-    class Backdrop : Form
+    // An invisible sheet over the whole private desktop. Windows shows it as solid black in every screenshot or
+    // recording of the screen, so
+    // nothing underneath is captured, whichever program or trust level asks. Windows' newer recording feature can
+    // otherwise see across desktops.
+    // Clicks and keys go straight through it.
+    class Shade : Form
     {
-        [StructLayout(LayoutKind.Sequential)]
-        struct WINDOWPOS
+        public const string Title = "SafeSpace shade";
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        [DllImport("user32.dll")]
+        static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
+        [DllImport("user32.dll")]
+        static extern bool SetWindowDisplayAffinity(IntPtr h, uint how);
+        [DllImport("user32.dll")]
+        static extern bool GetWindowDisplayAffinity(IntPtr h, out uint how);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetWindow(IntPtr h, uint which);
+        [DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindow(string kind, string title);
+        public Shade()
         {
-            public IntPtr h, after;
-            public int x, y, w, c;
-            public uint flags;
-        }
-
-        readonly Font title = new Font("Segoe UI Semibold", 22f), sub = new Font("Segoe UI", 11f);
-        readonly bool keys;
-        public Backdrop(bool keys)
-        {
-            this.keys = keys;
+            Text = Title;
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            BackColor = Color.Black;
             Bounds = SystemInformation.VirtualScreen;
-            BackColor = Look.Bg;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
-                | ControlStyles.UserPaint, true);
+            timer.Interval = 40;
+            timer.Tick += delegate
+            {
+                Cover();
+            };
         }
 
         protected override bool ShowWithoutActivation
@@ -529,48 +566,44 @@ namespace SafeSpace
             get
             {
                 var p = base.CreateParams;
-                p.ExStyle |= 0x08000080;
+                p.ExStyle |= 0x080800A0;
                 return p;
             }
-        } // never takes focus, not listed as a window
+        } // see-through, click-through, never takes focus, not listed as a window
 
-        protected override void WndProc(ref Message m)
+        protected override void OnHandleCreated(EventArgs e)
         {
-            if (m.Msg == 0x46)
-            {
-                var p = (WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(WINDOWPOS));
-                p.after = (IntPtr)1;
-                p.flags &= ~4u;
-                Marshal.StructureToPtr(p, m.LParam, false);
-            } // always at the back
+            base.OnHandleCreated(e);
+            SetLayeredWindowAttributes(Handle, 0, 1, 2);
+            SetWindowDisplayAffinity(Handle, 1);
+        } // 1 of 255: Windows skips a sheet that is fully clear
 
-            base.WndProc(ref m);
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Cover();
+            timer.Start();
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        // Stays above menus and new windows, and follows a change of screen size.
+        void Cover()
         {
-            var g = e.Graphics;
-            g.Clear(Look.Bg);
-            int step = Look.Px(48);
-            using (var n = new Pen(Look.Mix(Look.Bg, Look.Line, .28f)))
-            {
-                for (int x = 0; x < Width; x += step)
-                    g.DrawLine(n, x, 0, x, Height);
-                for (int y = 0; y < Height; y += step)
-                    g.DrawLine(n, 0, y, Width, y);
-            }
+            if (Bounds != SystemInformation.VirtualScreen)
+                Bounds = SystemInformation.VirtualScreen;
+            for (IntPtr h = GetWindow(Handle, 3); h != IntPtr.Zero; h = GetWindow(h, 3))
+                if (IsWindowVisible(h))
+                {
+                    Room.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x213);
+                    return;
+                }
+        }
 
-            var s = Screen.PrimaryScreen.Bounds;
-            s.Offset(-Bounds.X, -Bounds.Y);
-            int d = Look.Px(120), top = s.Y + s.Height / 2 - Look.Px(150);
-            Look.Shield(g, new RectangleF(s.X + (s.Width - d) / 2, top, d, d), Look.Accent, true);
-            var f = TextFormatFlags.HorizontalCenter | TextFormatFlags.Top;
-            TextRenderer.DrawText(g, "Private desktop", title,
-                new Rectangle(s.X, top + d + Look.Px(18), s.Width, Look.Px(50)), Look.Text, f);
-            TextRenderer.DrawText(g,
-                "Open your apps from the bar below. Choose Leave when you're done."
-                + (keys ? "\n" + Rescue.Keys + " brings you back at any time." : ""), sub,
-                new Rectangle(s.X, top + d + Look.Px(66), s.Width, Look.Px(70)), Look.Dim, f);
+        // Is it in place on this desktop?
+        public static bool Up()
+        {
+            uint how;
+            IntPtr h = FindWindow(null, Title);
+            return h != IntPtr.Zero && IsWindowVisible(h) && GetWindowDisplayAffinity(h, out how) && how == 1;
         }
     }
 }

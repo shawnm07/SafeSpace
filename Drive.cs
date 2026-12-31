@@ -23,6 +23,49 @@ namespace SafeSpace
         // Settings travel with the drive, so they aren't left on the PC.
         public static readonly string Data = Carried ? Path.Combine(Folder, "SafeSpace Data")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SafeSpace");
+        // Kept out of sight on the drive, like the other app folders.
+        public static void MakeData()
+        {
+            Directory.CreateDirectory(Data);
+            if (Carried)
+                File.SetAttributes(Data, File.GetAttributes(Data) | FileAttributes.Hidden);
+        }
+
+        // KeePassXC as carried in the kit: its folder sits beside SafeSpace and holds its own settings.
+        public static readonly string Kit = Path.Combine(Folder, "KeePassXC", "KeePassXC.exe");
+        public static string KeeArgs(string exe, string file)
+        {
+            string dir = Path.GetDirectoryName(exe), up = Path.GetDirectoryName(dir), args = "";
+            if (!File.Exists(Path.Combine(dir, ".portable")) && Carried)
+            {
+                try
+                {
+                    MakeData();
+                }
+                catch
+                {
+                }
+
+                args = "--config \"" + Path.Combine(Data, "keepassxc.ini") + "\" --localconfig \""
+                    + Path.Combine(Data, "keepassxc-local.ini") + "\"";
+            } // so it remembers nothing on this PC
+
+            // Opened without a file, the kit's copy goes straight to the databases beside it.
+            if (file == null && exe.Equals(Kit, StringComparison.OrdinalIgnoreCase))
+                try
+                {
+                    foreach (var f in Directory.GetFiles(up, "*.kdbx")
+                        .Where(f => f.EndsWith(".kdbx", StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(f => f, StringComparer.CurrentCultureIgnoreCase).Take(8))
+                        args += " \"" + f + "\"";
+                }
+                catch
+                {
+                }
+
+            return args.Trim();
+        }
+
         // Files that make Windows load extra code into a program. None of these belong beside SafeSpace.exe.
         public static List<string> PlantedFiles(string folder)
         {
@@ -31,11 +74,29 @@ namespace SafeSpace
                 return Directory.GetFiles(folder).Select(Path.GetFileName)
                     .Where(n => n.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
                     || System.Text.RegularExpressions.Regex.IsMatch(n, @"\.exe\.(config|local|manifest)$",
-                    System.Text.RegularExpressions.RegexOptions.IgnoreCase)).ToList();
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    .Concat(Directory.GetDirectories(folder).SelectMany(Rider)).ToList();
             }
             catch
             {
                 return new List<string>();
+            }
+        }
+
+        // .NET also looks one folder down: in a folder with the same name as the part it wants, or one named after a
+        // language.
+        static IEnumerable<string> Rider(string d)
+        {
+            string n = Path.GetFileName(d);
+            try
+            {
+                return Directory.GetFiles(d).Select(Path.GetFileName)
+                    .Where(f => f.EndsWith(".resources.dll", StringComparison.OrdinalIgnoreCase)
+                    || f.Equals(n + ".dll", StringComparison.OrdinalIgnoreCase)).Select(f => n + "\\" + f).ToList();
+            }
+            catch (Exception)
+            {
+                return new string[0];
             }
         }
 
@@ -122,6 +183,7 @@ namespace SafeSpace
                     Registry.CurrentUser,
                     Registry.LocalMachine
                 }
+
                 )
                     using (var k = h.OpenSubKey(@"Software\Policies\Microsoft\Windows\WindowsAI"))
                         if (k != null && (k.GetValue("DisableAIDataAnalysis") as int? ) == 1)
@@ -167,12 +229,14 @@ namespace SafeSpace
                     recent,
                     Path.Combine(recent, @"..\..\Office\Recent")
                 }
+
                 )
                     foreach (var link in new[]
                     {
                         name,
                         Path.GetFileNameWithoutExtension(name)
                     }
+
                     )
                         try
                         {
@@ -238,6 +302,7 @@ namespace SafeSpace
             ForeColor = Look.Text;
             ClientSize = new Size(Look.Px(620), Look.Px(480));
             StartPosition = FormStartPosition.CenterScreen;
+            Frame.Center(this);
             TopMost = true;
             ShowIcon = false;
             ShowInTaskbar = false;
@@ -425,6 +490,12 @@ namespace SafeSpace
             return e == ".pdf" || TextTypes.Contains(e) || Pictures.Contains(e);
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Look.NoCapture(this);
+        }
+
         public readonly int Pages = 1;
         int page;
         Pdf pdf;
@@ -449,6 +520,7 @@ namespace SafeSpace
             ShowIcon = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterScreen;
+            Frame.Center(this);
             Look.DarkFrame(this);
             var area = Screen.PrimaryScreen.Bounds;
             ClientSize = new Size(Math.Min(Look.Px(900), area.Width * 8 / 10),

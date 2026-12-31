@@ -144,6 +144,8 @@ namespace SafeSpace
         static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr t);
         [DllImport("advapi32.dll", SetLastError = true)]
         static extern bool GetTokenInformation(IntPtr t, int cls, out int v, int len, out int ret);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool GetTokenInformation(IntPtr t, int cls, IntPtr v, int len, out int ret);
         static bool HasAdminRights(IntPtr h)
         {
             IntPtr t;
@@ -157,6 +159,21 @@ namespace SafeSpace
             finally
             {
                 CloseHandle(t);
+            }
+        }
+
+        public static string CommandLine(int pid)
+        {
+            IntPtr h = OpenProcess(0x1000, false, pid);
+            if (h == IntPtr.Zero)
+                return null;
+            try
+            {
+                return CommandLine(h);
+            }
+            finally
+            {
+                CloseHandle(h);
             }
         }
 
@@ -181,59 +198,50 @@ namespace SafeSpace
             }
         }
 
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        struct TRUST_FILE
+        [DllImport("kernel32.dll")]
+        public static extern ulong GetTickCount64();
+        // Always allowed, unlike opening this process by its number, which SafeSpace forbids others.
+        [DllImport("kernel32.dll", EntryPoint = "GetCurrentProcess")]
+        public static extern IntPtr Myself();
+        public static bool HighIntegrity()
         {
-            public uint cb;
-            public string path;
-            public IntPtr h, subject;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        struct TRUST_DATA
-        {
-            public uint cb;
-            public IntPtr a, b;
-            public uint ui, revoke, choice;
-            public IntPtr file;
-            public uint action;
-            public IntPtr state, url;
-            public uint flags, context;
-            public IntPtr sig;
-        }
-
-        [DllImport("wintrust.dll")]
-        static extern int WinVerifyTrust(IntPtr wnd, [MarshalAs(UnmanagedType.LPStruct)] Guid action, ref TRUST_DATA d);
-        public static bool SignatureValid(string path) // offline check, nothing is sent anywhere
-        {
-            var f = new TRUST_FILE
+            IntPtr t, b = Marshal.AllocHGlobal(256);
+            if (!OpenProcessToken(Native.Myself(), 8, out t))
             {
-                path = path
-            };
-            f.cb = (uint)Marshal.SizeOf(typeof(TRUST_FILE));
-            IntPtr pf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(TRUST_FILE)));
-            Marshal.StructureToPtr(f, pf, false);
+                Marshal.FreeHGlobal(b);
+                return false;
+            }
+
             try
             {
-                var d = new TRUST_DATA
-                {
-                    ui = 2,
-                    choice = 1,
-                    file = pf,
-                    flags = 0x1010
-                };
-                d.cb = (uint)Marshal.SizeOf(typeof(TRUST_DATA));
-                return WinVerifyTrust((IntPtr)(-1), new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE"), ref d) == 0;
+                int r;
+                if (!GetTokenInformation(t, 25, b, 256, out r))
+                    return false;
+                IntPtr sid = Marshal.ReadIntPtr(b);
+                return Marshal.ReadInt32(sid, 8 + 4 * (Marshal.ReadByte(sid, 1) - 1)) >= 0x3000;
             }
             finally
             {
-                Marshal.DestroyStructure(pf, typeof(TRUST_FILE));
-                Marshal.FreeHGlobal(pf);
+                CloseHandle(t);
+                Marshal.FreeHGlobal(b);
             }
         }
 
-        [DllImport("kernel32.dll")]
-        public static extern ulong GetTickCount64();
+        public static bool HasAdminRights(int pid)
+        {
+            IntPtr h = OpenProcess(0x1000, false, pid);
+            if (h == IntPtr.Zero)
+                return false;
+            try
+            {
+                return HasAdminRights(h);
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
+        }
+
         public static string ImagePath(int pid)
         {
             IntPtr h = OpenProcess(0x1000, false, pid);
@@ -603,39 +611,16 @@ namespace SafeSpace
         }
 
         static readonly string OwnPath = System.Windows.Forms.Application.ExecutablePath;
-        static readonly string[] ProtectedFolders = new[]
-        {
-            Environment.SpecialFolder.Windows,
-            Environment.SpecialFolder.ProgramFiles,
-            Environment.SpecialFolder.ProgramFilesX86
-        }.Select(f => Environment.GetFolderPath(f)).Where(f => f.Length > 3).Select(f => f + "\\").ToArray();
-        static readonly Dictionary<string, bool> signed = new Dictionary<string,
-            bool>(StringComparer.OrdinalIgnoreCase);
         public static bool Trusted(string path)
         {
-            // Windows has a few folders inside its own that any program can write to.
-            if (ProtectedFolders.Any(f => path.StartsWith(f, StringComparison.OrdinalIgnoreCase))
-                && !Regex.IsMatch(path,
-                @"\\Windows\\(Temp|Tasks|Tracing|System32\\(spool|Tasks|Microsoft\\Crypto))\\", IC))
-                return true;
-            string key;
-            try
-            {
-                key = path + "|" + File.GetLastWriteTimeUtc(path).Ticks;
-            }
-            catch
-            {
-                return false;
-            }
+            return Trust.Shielded(path) || Trust.Publisher(path) != null;
+        }
 
-            bool ok;
-            lock (signed)
-                if (signed.TryGetValue(key, out ok))
-                    return ok;
-            ok = Native.SignatureValid(path);
-            lock (signed)
-                signed[key] = ok;
-            return ok;
+        // Who made it, as far as that can be proven: a file outside the protected folders can claim any name in its
+        // details, but not in its signature.
+        string Maker(string path)
+        {
+            return Trust.Shielded(path) ? About(path)[0] : Trust.Publisher(path) ?? "";
         }
 
         public bool IsKeep(Proc p)
@@ -655,10 +640,11 @@ namespace SafeSpace
                 || p.Path.IndexOf("\\microsoft shared\\ink\\", StringComparison.OrdinalIgnoreCase) >= 0)
                 return true;
             var a = About(p.Path);
+            string maker = Maker(p.Path);
             if (AiWords.IsMatch(a[1]))
                 return false; // PC makers and Windows ship AI assistants too
-            return Security.IsMatch(a[0]) || Hardware.IsMatch(a[0])
-                || (a[0].StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase)
+            return Security.IsMatch(maker) || Hardware.IsMatch(maker)
+                || (maker.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase)
                 && a[1].IndexOf("Operating System", StringComparison.OrdinalIgnoreCase) >= 0 && !p.Window);
         }
 
@@ -1387,12 +1373,14 @@ namespace SafeSpace
                 "graphicsCaptureProgrammatic|screen capture",
                 "graphicsCaptureWithoutBorder|screen capture"
             }
+
             )
                 foreach (var sub in new[]
                 {
                     "",
                     "\\NonPackaged"
                 }
+
                 )
                     try
                     {

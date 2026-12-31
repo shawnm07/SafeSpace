@@ -154,8 +154,9 @@ namespace SafeSpace
         // rights.
         static readonly System.Text.RegularExpressions.Regex Loader =
             new System.Text.RegularExpressions.Regex(
-            @"^(COR_|CORECLR_|COMPLUS_|DOTNET_|QT_|ELECTRON_|NODE_|PYTHON|_?JAVA_|JDK_JAVA|OPENSSL_|SSLKEYLOGFILE"
-            + @"|__COMPAT_LAYER|VSTO_)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            @"^(COR_|CORECLR_|COMPLUS_|DOTNET_|QT_|ELECTRON_|NODE_|PYTHON|_?JAVA_|JDK_JAVA|OPENSSL_"
+            + @"|APPDOMAIN_MANAGER_|SSLKEYLOGFILE|__COMPAT_LAYER|VSTO_)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         // only the ones that could load code into SafeSpace itself while it has admin rights
         public static List<string> Planted()
         {
@@ -165,6 +166,7 @@ namespace SafeSpace
                 "Environment",
                 "Volatile Environment"
             }
+
             )
                 using (var k = Registry.CurrentUser.OpenSubKey(key))
                     if (k != null)
@@ -177,7 +179,8 @@ namespace SafeSpace
         {
             return n.StartsWith("COR_", StringComparison.OrdinalIgnoreCase)
                 || n.StartsWith("COMPLUS_", StringComparison.OrdinalIgnoreCase)
-                || n.StartsWith("DOTNET_STARTUP", StringComparison.OrdinalIgnoreCase);
+                || n.StartsWith("DOTNET_STARTUP", StringComparison.OrdinalIgnoreCase)
+                || n.StartsWith("APPDOMAIN_MANAGER_", StringComparison.OrdinalIgnoreCase);
         }
 
         // the private desktop and its apps start without them, and look for programs only in Windows' own folders
@@ -196,6 +199,10 @@ namespace SafeSpace
         public static extern uint GetClipboardSequenceNumber();
         [DllImport("user32.dll")]
         public static extern int CountClipboardFormats();
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindowAsync(IntPtr h, int how);
+        [DllImport("user32.dll")]
+        public static extern bool GetCursorPos(out System.Drawing.Point p);
         [DllImport("user32.dll")]
         public static extern bool IsZoomed(IntPtr h);
         [StructLayout(LayoutKind.Sequential)]
@@ -216,14 +223,17 @@ namespace SafeSpace
                 return WrongUser; // a different admin account approved the prompt
             bool basic = a.Contains("basic");
             quick = a.Contains("quick");
+            own = a.Contains("ownbrowser");
+            suggest = a.Contains("suggest");
             offline = 0;
-            Func<string, bool> isNet = x => x.Length == 4 && x.StartsWith("net") && char.IsDigit(x[3]);
+            Func<string, bool> isPick = x => System.Text.RegularExpressions.Regex.IsMatch(x, @"^open\d{1,3}$");
+            pick = a.FirstOrDefault(isPick);
+            Func<string, bool> isNet = x => System.Text.RegularExpressions.Regex.IsMatch(x, @"^net\d{1,2}$");
             var asked = a.FirstOrDefault(isNet);
             if (asked != null && !basic)
-                offline = asked[3] - '0';
-            if ((offline & NetBlock.Both) == 0)
-                offline = NetBlock.Off;
-            a = a.Where(x => x != "basic" && x != "quick" && !isNet(x)).ToArray();
+                offline = NetBlock.Clean(int.Parse(asked.Substring(3)));
+            a = a.Where(x => x != "basic" && x != "quick" && x != "ownbrowser" && x != "suggest" && !isNet(x)
+                && !isPick(x)).ToArray();
             if (!basic
                 && !new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
                 return WrongUser;
@@ -236,6 +246,7 @@ namespace SafeSpace
                     return NoScreen;
                 try
                 {
+                    Mon.TruePixels();
                     CleanEnvironment();
                     int t;
                     return Run(user, 25000, basic, out t);
@@ -251,14 +262,24 @@ namespace SafeSpace
         // The controller's own token with the Administrators group switched off and privileges removed.
         static IntPtr LimitedToken(string user)
         {
-            IntPtr mine, res, admins, me, sd, dacl;
+            IntPtr mine, res, admins, mark, me, sd, dacl;
             bool present, def;
-            if (!OpenProcessToken(Process.GetCurrentProcess().Handle, 0xF01FF, out mine))
+            if (!OpenProcessToken(Native.Myself(), 0xF01FF, out mine))
                 throw Err("token");
             ConvertStringSidToSid("S-1-5-32-544", out admins);
+            ConvertStringSidToSid(NetBlock.MarkSid, out mark);
             ConvertStringSidToSid(user, out me);
-            if (!CreateRestrictedToken(mine, 1, 1, new[] { new SID_AND_ATTRIBUTES { sid = admins } }, 0, IntPtr.Zero, 0,
-                IntPtr.Zero, out res))
+            var off = new List<SID_AND_ATTRIBUTES>
+            {
+                new SID_AND_ATTRIBUTES
+                {
+                    sid = admins
+                }
+            };
+            if ((offline & NetBlock.Others) != 0)
+                // lets the traffic rules tell private apps from the same apps elsewhere
+                off.Add(new SID_AND_ATTRIBUTES { sid = mark });
+            if (!CreateRestrictedToken(mine, 1, off.Count, off.ToArray(), 0, IntPtr.Zero, 0, IntPtr.Zero, out res))
                 throw Err("limited token");
             if (!SetTokenInformation(res, 4, ref me, IntPtr.Size))
                 throw Err("owner"); // new files belong to the user
@@ -291,7 +312,24 @@ namespace SafeSpace
 
         public static void EndNow(uint code)
         {
-            TerminateProcess(Process.GetCurrentProcess().Handle, code);
+            TerminateProcess(Native.Myself(), code);
+        }
+
+        // Programs with a window the user can see on the normal desktop. If that can't be read, every one counts, so
+        // nothing is ended by mistake.
+        public static HashSet<int> WindowsOnNormal()
+        {
+            IntPtr h = OpenDesktop("Default", 0, false, 0x41);
+            if (h == IntPtr.Zero)
+                return new HashSet<int>(Process.GetProcesses().Select(p => p.Id));
+            try
+            {
+                return Guard.Showing(h);
+            }
+            finally
+            {
+                CloseDesktop(h);
+            }
         }
 
         public static bool OnNormal()
@@ -299,7 +337,7 @@ namespace SafeSpace
             return InputDesktop() == "Default";
         }
 
-        static List<int> InJob(IntPtr job)
+        public static List<int> InJob(IntPtr job)
         {
             int size = 8 + 1024 * IntPtr.Size;
             var b = Marshal.AllocHGlobal(size);
@@ -332,11 +370,11 @@ namespace SafeSpace
             var showing = Guard.Showing(desk);
             var names = rest.Where(showing.Contains)
                 .Select(p => Path.GetFileNameWithoutExtension(Native.ImagePath(p) ?? "App")).Distinct().ToList();
-            if (names.Count > 0 && Ask.Show(null, "Private apps are still open",
+            if (names.Count > 0 && !Ask.Show(null, "Private apps are still open",
                 ("SafeSpace came back because something went wrong, but these are still open on the private "
                 + "desktop: ") + string.Join(", ", names)
-                + ".\n\nGo back to save your work, or end them now and lose anything unsaved.", "Go back",
-                "End them now"))
+                + ".\n\nGo back to save your work, or end them now and lose anything unsaved.",
+                "End them now", "Go back"))
                 return false;
             TerminateJobObject(job, 1);
             return true;
@@ -347,8 +385,10 @@ namespace SafeSpace
         static Thread CutApps(IntPtr job, NetBlock net, WaitHandle stop)
         {
             foreach (var app in KnownApps())
-                net.BlockApp(app.Value);
-            net.BlockApp(Drive.Exe);
+                net.Apply(app.Value);
+            net.Apply(Drive.Exe);
+            if ((offline & NetBlock.Others) != 0)
+                net.Apply(Web.Find());
             var port = CreateIoCompletionPort((IntPtr)(-1), IntPtr.Zero, IntPtr.Zero, 1);
             var info = new JobPort
             {
@@ -367,10 +407,10 @@ namespace SafeSpace
                         IntPtr key, value;
                         bool got = GetQueuedCompletionStatus(port, out msg, out key, out value, 250);
                         if (got && msg == 6)
-                            net.BlockApp(Native.ImagePath(value.ToInt32()));
+                            net.Apply(Native.ImagePath(value.ToInt32()));
                         else if (!got)
                             foreach (var p in InJob(job))
-                                net.BlockApp(Native.ImagePath(p)); // and a second look, in case a report was missed
+                                net.Apply(Native.ImagePath(p)); // and a second look, in case a report was missed
                     }
                     catch (ObjectDisposedException)
                     {
@@ -389,8 +429,53 @@ namespace SafeSpace
             return t;
         }
 
-        static bool quick;
+        // "Away" is set while the user has gone back to the normal desktop for a moment. The private desktop and its
+        // apps stay open.
+        // Only the private side can set it. Ordinary programs see "Parked", which decides nothing, and can ask to go
+        // back with "Return".
+        public static EventWaitHandle Signal(string kind, string id)
+        {
+            try
+            {
+                return Rescue.Open(kind, id);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool Lit(string kind, string id)
+        {
+            using (var e = Signal(kind, id))
+                return e != null && e.WaitOne(0);
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool SetKernelObjectSecurity(IntPtr h, int what, IntPtr sd);
+        static void HighOnly(WaitHandle h) // programs without admin rights can't signal it
+        {
+            IntPtr sd;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptor("S:(ML;;NW;;;HI)", 1, out sd, IntPtr.Zero)
+                || !SetKernelObjectSecurity(h.SafeWaitHandle.DangerousGetHandle(), 0x10, sd))
+                throw Err("signal rules");
+        }
+
+        // Other programs may see SafeSpace's own processes and wait for them, but not end them: with all of them gone,
+        // nobody would bring the normal desktop back.
+        public static void Shield()
+        {
+            IntPtr sd;
+            if (!Native.HighIntegrity())
+                return; // without admin permission Windows can't tell SafeSpace from other programs
+            if (ConvertStringSecurityDescriptorToSecurityDescriptor("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x121400;;;"
+                + WindowsIdentity.GetCurrent().User.Value + ")", 1, out sd, IntPtr.Zero))
+                SetKernelObjectSecurity(Native.Myself(), 4, sd);
+        }
+
+        static bool quick, own, suggest;
         static int offline;
+        static string pick;
         static int Run(string user, int hangMs, bool basic, out int tries)
         {
             tries = 0;
@@ -426,9 +511,30 @@ namespace SafeSpace
                 out made, rule))
             using (var keys = new EventWaitHandle(false, EventResetMode.ManualReset, "Local\\SafeSpace.Keys." + id,
                 out made, rule))
+            using (var gone = new EventWaitHandle(false, EventResetMode.ManualReset, "Local\\SafeSpace.Away." + id,
+                out made, rule))
+            using (var minimized = new EventWaitHandle(false, EventResetMode.ManualReset,
+                "Local\\SafeSpace.Parked.desktop", out made, rule))
+            using (var back = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\SafeSpace.Return.desktop",
+                out made, rule))
             using (var status = new GuardStatus(id, user))
             using (var stop = new ManualResetEvent(false))
             {
+                if (!basic)
+                    foreach (var h in new[]
+                    {
+                        gone,
+                        beat,
+                        left,
+                        pulse,
+                        panic,
+                        keys
+                    }
+
+                    )
+                        HighOnly(h);
+                minimized.Reset();
+                back.Reset();
                 // Everything opened on the private desktop belongs to this job, so the live check can tell what
                 // doesn't.
                 IntPtr job = CreateJobObject(IntPtr.Zero, null);
@@ -472,8 +578,30 @@ namespace SafeSpace
                     }
 
                 if (net != null)
-                    guard.Leaks = () => net.Failed;
+                    guard.Leaks = () => net.Failed.Select(n => n
+                        + ((offline & NetBlock.Others) != 0 ? " could not be let online"
+                        : " could not be cut off from the internet")).ToList();
                 // A second process that brings the normal desktop back if this one can't. Nothing is shown without it.
+                Still still = null;
+                try
+                {
+                    still = new Still(id, user);
+                }
+                catch (Exception)
+                {
+                }
+
+                Action look = delegate
+                {
+                    try
+                    {
+                        if (still != null)
+                            still.Take();
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }; // without the picture, the surroundings are just dark
                 Process rescue = null;
                 Action aid = delegate
                 {
@@ -486,6 +614,7 @@ namespace SafeSpace
                 bool sick = false;
                 again:
                     panic.Reset();
+                gone.Reset();
                 int quit = -1, looks = 0;
                 Stopwatch since = null;
                 try
@@ -504,7 +633,8 @@ namespace SafeSpace
                         si.desktop = "WinSta0\\" + name;
                         Native.PROCESS_INFORMATION pi;
                         var cmd = new StringBuilder("\"" + exe + "\" --roomui " + id + " "
-                            + Process.GetCurrentProcess().Id + " " + tries + " offline" + offline, 4096);
+                            + Process.GetCurrentProcess().Id + " " + tries + " offline" + offline + (own ? "+own" : "")
+                            + (suggest ? "+suggest" : "") + (pick == null ? "" : "+" + pick), 4096);
                         if (!CreateProcessAsUser(token, exe, cmd, IntPtr.Zero, IntPtr.Zero, false, 4, IntPtr.Zero,
                             Path.GetDirectoryName(exe), ref si, out pi))
                             throw Err("bar");
@@ -531,13 +661,17 @@ namespace SafeSpace
 
                             if (ready) // the bar is ready, so the user never sees an empty screen
                             {
-                                if (!Switch(desk))
+                                if (!gone.WaitOne(0))
+                                    look();
+                                if (!gone.WaitOne(0) && !Switch(desk))
                                     throw Err("switch");
                                 shown = true;
                                 if (since == null)
                                     since = Stopwatch.StartNew();
-                                // counted in waits, not clock time, so waking from sleep doesn't look like a freeze
                                 int missed = 0, away = 0;
+                                bool parked = false;
+                                // counted in waits, not clock time, so waking from sleep doesn't look like a freeze
+                                var moved = Stopwatch.StartNew();
                                 while (WaitForSingleObject(pi.hProcess, 0) != 0)
                                 {
                                     pulse.Set();
@@ -591,6 +725,40 @@ namespace SafeSpace
                                         {
                                         } // whatever got in can't send anything out meanwhile
 
+                                    // Minimized: the normal desktop shows until the user returns. Never more than one
+                                    // switch a second, whoever asks, because rapid switching can upset Windows' screen
+                                    // drawing.
+                                    if (back.WaitOne(0) || guard.Alarmed)
+                                        gone.Reset();
+                                    bool park = gone.WaitOne(0);
+                                    if (park != parked && moved.ElapsedMilliseconds >= 1000)
+                                    {
+                                        if (!park && Rescue.Reported())
+                                        {
+                                            sick = true;
+                                            quit = NoScreen;
+                                            break;
+                                        }
+
+                                        if (park)
+                                        {
+                                            ShowNormal();
+                                            minimized.Set();
+                                        }
+                                        else
+                                        {
+                                            minimized.Reset();
+                                            look();
+                                            Switch(desk);
+                                        }
+
+                                        parked = park;
+                                        moved.Restart();
+                                        away = 0;
+                                    }
+
+                                    if (parked || park)
+                                        continue;
                                     // Windows can fall back to the normal desktop after a lock screen. Go back in, so
                                     // the user can leave properly.
                                     away = !sick && InputDesktop() == "Default" ? away + 1 : 0;
@@ -635,6 +803,8 @@ namespace SafeSpace
                 }
                 finally
                 {
+                    gone.Reset();
+                    minimized.Reset();
                     // Retry for a while: Windows refuses to switch while the lock screen is showing.
                     for (int i = 0; i < 1200; i++)
                     {
@@ -665,6 +835,8 @@ namespace SafeSpace
                     cutter.Join(3000);
                 if (net != null)
                     net.Dispose(); // last, so nothing private is still running when the internet comes back
+                if (still != null)
+                    still.Dispose();
                 CloseDesktop(desk);
                 Native.CloseHandle(token);
                 Native.CloseHandle(job);
@@ -676,9 +848,18 @@ namespace SafeSpace
         // ---------- bar ----------
         public static int Ui(string[] a)
         {
+            Mon.TruePixels();
             int cut = 0;
             foreach (var x in a.Where(x => x.StartsWith("offline")))
-                int.TryParse(x.Substring(7), out cut);
+            {
+                Bar.Own = x.Contains("+own");
+                Bar.Suggest = x.Contains("+suggest");
+                var o = System.Text.RegularExpressions.Regex.Match(x, @"\+open(\d{1,3})(\+|$)");
+                if (o.Success)
+                    Bar.Pick = int.Parse(o.Groups[1].Value);
+                int.TryParse(x.Substring(7).Split('+')[0], out cut);
+            }
+
             a = a.Where(x => !x.StartsWith("offline")).ToArray();
             if (a.Length < 4)
                 return 1;
@@ -699,8 +880,26 @@ namespace SafeSpace
             if (bar.Done)
                 // end at once: Windows' PDF reader can crash while closing, and a crash report could hold part of a
                 // document
-                TerminateProcess(Process.GetCurrentProcess().Handle, 0);
+                TerminateProcess(Native.Myself(), 0);
             return bar.Done ? 0 : 1;
+        }
+
+        // A known app outside the protected folders must be signed by its own maker, not just by anyone. Otherwise a
+        // lookalike could take its place on the bar.
+        static bool Real(string title, string path)
+        {
+            if (Trust.Shielded(path))
+                return true;
+            string who = Trust.Publisher(path), want = Maker(title);
+            return who != null && System.Text.RegularExpressions.Regex.IsMatch(who, want,
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+
+        public static string Maker(string title)
+        {
+            return title == "KeePassXC" ? "DroidMonkey" : title == "KeePass" ? "Dominik Reichl" : title == "Bitwarden"
+                ? "Bitwarden|8bit Solutions" : title == "1Password" ? "Agile ?Bits|1Password"
+                : "^Microsoft Corporation$";
         }
 
         public static List<KeyValuePair<string, string>> KnownApps()
@@ -711,7 +910,7 @@ namespace SafeSpace
                 la = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             Action<string, string[]> add = (title, paths) =>
             {
-                var f = paths.FirstOrDefault(p => !string.IsNullOrEmpty(p) && File.Exists(p) && Engine.Trusted(p));
+                var f = paths.FirstOrDefault(p => !string.IsNullOrEmpty(p) && File.Exists(p) && Real(title, p));
                 if (f != null)
                     res.Add(new KeyValuePair<string, string>(title, f));
             };
@@ -722,7 +921,8 @@ namespace SafeSpace
                     return k == null ? null : ((k.GetValue("") as string) ?? "").Trim('"');
             };
             // the drive's own copy first
-            add("KeePassXC", new[] { Drive.Find("KeePassXC.exe"), Path.Combine(pf, @"KeePassXC\KeePassXC.exe") });
+            add("KeePassXC", new[] { Drive.Kit, Drive.Find("KeePassXC.exe"),
+                Path.Combine(pf, @"KeePassXC\KeePassXC.exe") });
             add("KeePass", new[] { Drive.Find("KeePass.exe"), Path.Combine(pf, @"KeePass Password Safe 2\KeePass.exe"),
                 Path.Combine(x86, @"KeePass Password Safe 2\KeePass.exe") });
             add("Bitwarden", new[] { Path.Combine(la, @"Programs\Bitwarden\Bitwarden.exe"),
@@ -736,22 +936,24 @@ namespace SafeSpace
     }
 
     // Sits along the bottom of the private desktop, which has no taskbar of its own.
-    class Bar : Form
+    partial class Bar : Form
     {
         public bool Done;
         readonly int attempt, self = Process.GetCurrentProcess().Id;
         readonly Process controller;
         readonly EventWaitHandle beat;
         bool keys;
-        readonly FlowLayoutPanel open = new FlowLayoutPanel(), left = new FlowLayoutPanel();
+        readonly FlowLayoutPanel right = new FlowLayoutPanel();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-        string shown = "";
         bool leaving;
         readonly int cut;
         readonly Label clip = new Label();
         DateTime began = DateTime.UtcNow;
         uint clipSeen;
         DateTime clipAt;
+        bool clipOutside;
+        readonly EventWaitHandle away;
+        readonly Dictionary<string, string> profiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         const int ClipSeconds = 30;
         public Bar(string id, int controllerPid, int attempt, int cut)
         {
@@ -800,12 +1002,6 @@ namespace SafeSpace
                 using (var n = new Pen(Look.Accent, Look.Scale))
                     e.Graphics.DrawLine(n, 0, 0, Width, 0);
             };
-            left.Dock = DockStyle.Left;
-            left.AutoSize = true;
-            left.WrapContents = false;
-            open.Dock = DockStyle.Fill;
-            open.WrapContents = false;
-            open.Padding = new Padding(px(12), 0, 0, 0);
             try
             {
                 guard = new GuardStatus(id);
@@ -814,34 +1010,16 @@ namespace SafeSpace
             {
             }
 
-            left.Controls.Add(light);
             light.Click += delegate
             {
                 Explain();
             };
-            foreach (var app in Room.KnownApps())
-            {
-                var x = app;
-                left.Controls.Add(Btn(x.Key, "Open " + x.Key, delegate
-                {
-                    Launch(x.Value, null);
-                }));
-            }
-
-            left.Controls.Add(Btn(Drive.Carried ? "Drive files\u2026" : "Open a file\u2026", null, delegate
-            {
-                Files();
-            }));
-            left.Controls.Add(Btn("Other program\u2026", null, delegate
-            {
-                Browse();
-            }));
-            var right = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Right,
-                AutoSize = true,
-                WrapContents = false
-            };
+            away = Room.Signal("Away", id);
+            if (Room.InJob(IntPtr.Zero).Count == 1)
+                Web.Forget(0); // left by a crash. Not while private apps are still open
+            right.Dock = DockStyle.Right;
+            right.AutoSize = true;
+            right.WrapContents = false;
             clip.AutoSize = true;
             clip.ForeColor = Look.Dim;
             clip.Margin = new Padding(px(8), px(8), px(14), 0);
@@ -869,8 +1047,8 @@ namespace SafeSpace
             }
 
             right.Controls.Add(leave);
-            Controls.Add(open);
-            Controls.Add(left);
+            StartTasks();
+            Controls.Add(tasks);
             Controls.Add(right);
             clipSeen = Room.GetClipboardSequenceNumber();
             clipAt = DateTime.UtcNow;
@@ -881,9 +1059,20 @@ namespace SafeSpace
             };
             Shown += delegate
             {
-                new Backdrop(keys).Show();
+                try
+                {
+                    still = new Still(id);
+                }
+                catch (Exception)
+                {
+                }
+
+                Buttons();
                 timer.Start();
+                mouse.Start();
                 Tick();
+                if (Kit.On && attempt == 1)
+                    BeginInvoke((Action)StartKit);
             };
             FormClosing += delegate (object o, FormClosingEventArgs e)
             {
@@ -895,17 +1084,6 @@ namespace SafeSpace
             };
         }
 
-        static Pill Btn(string t, string say, EventHandler click)
-        {
-            var b = new Pill(t, false)
-            {
-                Margin = new Padding(0, 0, Look.Px(6), 0),
-                AccessibleName = say ?? t
-            };
-            b.Click += click;
-            return b;
-        }
-
         // ---------- live check ----------
         readonly StatusPill light = new StatusPill();
         readonly GuardStatus guard;
@@ -914,6 +1092,7 @@ namespace SafeSpace
         bool alarmed;
         readonly Stopwatch up = Stopwatch.StartNew();
         double age;
+        int shadeOff;
         void ReadGuard()
         {
             int l = -1;
@@ -944,6 +1123,17 @@ namespace SafeSpace
                     + "it's stuck. If this message stays, choose Leave.";
             }
 
+            // Checked here, next to what it protects. Two looks in a row, because the rescue process may just be
+            // starting again.
+            shadeOff = Shade.Up() ? 0 : shadeOff + 1;
+            if (shadeOff > 2 && level != Guard.Threat)
+            {
+                string s =
+                    "Screen recorders aren't being blacked out right now, so a recording could show this desktop.";
+                found = level == Guard.Caution && found != "" ? found + "\n" + s : s;
+                level = Guard.Caution;
+            }
+
             light.Set(level, found.Split('\n').Length);
             if (level == Guard.Threat && !alarmed)
             {
@@ -958,8 +1148,7 @@ namespace SafeSpace
             string note = "\n\nChecked every " + Guard.EverySeconds + " seconds. Last check: "
                 + (ago < 2 ? "just now" : ago + " seconds ago") + ".";
             if (level == Guard.Clear)
-                Ask.Tell(this, "No problems found",
-                    ("Nothing unexpected is on this desktop, inside your private "
+                Ask.Tell(this, "No problems found", ("Nothing unexpected is on this desktop, inside your private "
                     + "apps or newly running as admin. No check can catch everything.") + note);
             else if (level < 0)
                 Ask.Tell(this, "Checking", "The first check is still running.");
@@ -974,6 +1163,11 @@ namespace SafeSpace
         void Alarm()
         {
             leaving = true;
+            mouse.Stop();
+            if (open_ != null)
+                open_.Close();
+            if (frame != null && frame.Mode == Frame.As.Full)
+                frame.Set(Frame.As.Max);
             var cover = new Cover(found);
             cover.Show();
             cover.BringToFront();
@@ -992,7 +1186,8 @@ namespace SafeSpace
                     }
 
                 foreach (var f in Application.OpenForms.Cast<Form>()
-                    .Where(f => f is Viewer || f is Ask || f is FilePicker).ToList())
+                    .Where(f => f is Viewer || f is Ask || f is FilePicker || f is SheetForm
+                    || f is SheetForm.PasswordForm || f is KitForm).ToList())
                     f.Close();
                 var vis = Native.Windows(true);
                 foreach (var p in Apps(true))
@@ -1060,13 +1255,38 @@ namespace SafeSpace
             }
         }
 
+        // Back to the normal desktop for a moment, for example to carry something over by copy and paste. The
+        // controller does the switching.
+        void Minimize()
+        {
+            if (leaving || away == null)
+                return;
+            WatchClipboard();
+            away.Set();
+        }
+
         // The clipboard can't be made private, so whatever is copied here only stays on it for a short time.
+        // Something copied on the normal desktop while this one is minimized gets its full time once the user is back.
         void WatchClipboard()
         {
+            bool gone = away != null && away.WaitOne(0);
             uint n = Room.GetClipboardSequenceNumber();
             if (n != clipSeen)
             {
                 clipSeen = n;
+                clipAt = DateTime.UtcNow;
+                clipOutside = gone;
+            }
+
+            if (clipOutside)
+            {
+                if (gone)
+                {
+                    clip.Visible = false;
+                    return;
+                }
+
+                clipOutside = false;
                 clipAt = DateTime.UtcNow;
             }
 
@@ -1093,19 +1313,108 @@ namespace SafeSpace
                 clip.Visible = any;
         }
 
-        // Maximized apps would otherwise run underneath the bar.
-        void KeepAboveBar(IntPtr h)
+        // ---------- the window around it all ----------
+        Frame frame;
+        Still still;
+        int seen, turn;
+        readonly System.Windows.Forms.Timer mouse = new System.Windows.Forms.Timer();
+        int calm = -1, notes;
+        IEnumerable<IntPtr> Windows_()
         {
-            Room.RECT r;
-            if (!Room.IsZoomed(h) || !Room.GetWindowRect(h, out r) || r.b <= Top + 2 || r.t >= Bottom || r.l >= Right
-                || r.r <= Left)
-                return;
-            int want = Top - r.t;
-            Room.SetWindowPos(h, IntPtr.Zero, r.l, r.t, r.r - r.l, want, 0x14);
-            Room.RECT now;
-            if (Room.GetWindowRect(h, out now) && now.b > Top && now.b - Top < want / 2)
-                // older apps are scaled by Windows and come out taller than asked
-                Room.SetWindowPos(h, IntPtr.Zero, r.l, r.t, r.r - r.l, want - (now.b - Top), 0x14);
+            return Native.Windows(true).Where(w => w.Key != self).SelectMany(w => w.Value)
+                .Concat(Docs().Select(v => v.Handle)).Distinct();
+        }
+
+        void Buttons()
+        {
+            frame = new Frame(this, Windows_, keys, away != null);
+            frame.Wide = Refit;
+            frame.Title.RightClick = TitleMenu;
+            frame.Title.Min.Enabled = away != null;
+            frame.Title.Min.Click += delegate
+            {
+                Minimize();
+            };
+            frame.Title.Close_.Click += delegate
+            {
+                Leave_();
+            };
+            if (away != null)
+                frame.Back.MouseDown += (o, e) =>
+                {
+                    if (e.Button == MouseButtons.Left)
+                        Minimize();
+                };
+            // Quick enough to follow the mouse in full screen, and otherwise only now and then.
+            mouse.Interval = 15;
+            mouse.Tick += delegate
+            {
+                if (away != null && away.WaitOne(0))
+                    return;
+                Point m;
+                bool pressed = MouseButtons != MouseButtons.None;
+                if (!Room.GetCursorPos(out m))
+                    m = new Point(-99999, -99999);
+                Follow(m, pressed, Environment.TickCount);
+                Arrows();
+                Front_();
+                if (++turn % 8 != 0)
+                    return;
+                if (!pressed && !leaving)
+                {
+                    frame.Check();
+                    frame.Arrange();
+                }
+
+                Picture_();
+            };
+        }
+
+        void Picture_()
+        {
+            try
+            {
+                if (still != null && still.Turn != seen && still.Turn != 0)
+                {
+                    seen = still.Turn;
+                    frame.Back.Set(still.Read());
+                }
+            }
+            catch (Exception)
+            {
+                still = null;
+            }
+        }
+
+        void Follow(Point m, bool pressed, int now)
+        {
+            if (frame.Mode == Frame.As.Full)
+            {
+                int n = found.Split('\n').Length;
+                bool news = level > calm || (level == calm && n > notes);
+                if (news)
+                {
+                    calm = level;
+                    notes = n;
+                    frame.Set(Frame.As.Max);
+                    return;
+                }
+            } // anything new the live check has to say brings the bar back
+
+            calm = level;
+            notes = found.Split('\n').Length;
+            frame.Follow(m, pressed, now);
+        }
+
+        void Refit()
+        {
+            Lay();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Look.NoCapture(this);
         }
 
         void Tick()
@@ -1120,36 +1429,8 @@ namespace SafeSpace
             } // never leave the user stuck here
 
             WatchClipboard();
-            var wins = Native.Windows(true);
-            var mine = Application.OpenForms.OfType<Viewer>().ToDictionary(v => v.Handle, v => v.Text);
-            wins.Remove(self);
-            if (mine.Count > 0)
-                wins[self] = mine.Keys.ToList();
-            foreach (var h in wins.SelectMany(w => w.Value))
-                KeepAboveBar(h);
-            string now = string.Join(",", wins.SelectMany(w => w.Value).Select(h => h.ToInt64()));
-            if (now == shown)
-                return;
-            shown = now;
-            open.SuspendLayout();
-            foreach (var c in open.Controls.Cast<Control>().ToList())
-                c.Dispose();
-            foreach (var w in wins)
-                foreach (var h in w.Value)
-                {
-                    var hwnd = h;
-                    string label = mine.ContainsKey(hwnd) ? mine[hwnd] : NameOf(w.Key);
-                    if (label.Length > 24)
-                        label = label.Substring(0, 23) + "\u2026";
-                    open.Controls.Add(Btn(label, "Switch to " + label, delegate
-                    {
-                        if (Room.IsIconic(hwnd))
-                            Room.ShowWindow(hwnd, 9);
-                        Room.SetForegroundWindow(hwnd);
-                    }));
-                }
-
-            open.ResumeLayout();
+            WatchExcel();
+            Tasks_();
         }
 
         // The controller is gone, so nothing watches this desktop any more. Go back at once, then ask the private apps
@@ -1203,57 +1484,155 @@ namespace SafeSpace
         {
             return Native.Windows(visible)
                 .Keys.Where(p => p != self
+                && !string.Equals(Native.ImagePath(p), Drive.Exe, StringComparison.OrdinalIgnoreCase)
                 && !System.Text.RegularExpressions.Regex.IsMatch(NameOf(p), "^(ctfmon|conhost|dwm|csrss|App)$",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase)).ToList();
         }
 
-        void Launch(string exe, string file)
+        public static bool Suggest; // bring address bar suggestions along
+        public static bool Own; // open the browser with the user's normal profile
+        static List<Process> Elsewhere(string name)
         {
-            string name = Path.GetFileNameWithoutExtension(exe);
-            var here = Apps(false).Select(NameOf).ToList();
-            if (Process.GetProcessesByName(name).Length > 0 && !here.Contains(name, StringComparer.OrdinalIgnoreCase))
+            var job = Room.InJob(IntPtr.Zero);
+            return Process.GetProcessesByName(name)
+                .Where(p => p.SessionId == Process.GetCurrentProcess().SessionId && !job.Contains(p.Id)).ToList();
+        }
+
+        // A browser uses each profile only once. If it already runs on the normal desktop, the page would open there,
+        // where it isn't protected.
+        enum Use
+        {
+            No,
+            Mine,
+            Private
+        }
+
+        Use Freed(string exe)
+        {
+            string name = Path.GetFileNameWithoutExtension(exe), title = Web.Title(exe);
+            var others = Elsewhere(name);
+            if (others.Count == 0)
+                return Use.Mine;
+            if (Room.WindowsOnNormal().Overlaps(others.Select(p => p.Id)))
             {
-                Ask.Tell(this, "Close it there first",
-                    name + (" is already open on your normal desktop, where it isn't protected.\n\nChoose Leave, "
-                    + "close it there, then come back."));
-                return;
+                string why = title
+                    + " is open on your normal desktop, and your profile can only be used in one place.\n\n";
+                if (away == null)
+                    return Ask.Pick(this, "Your profile is in use",
+                        why + "Open a private window here instead, or choose Leave, close it there and come back.",
+                        "Open private", "Cancel") == 0 ? Use.Private : Use.No;
+                int a = Ask.Pick(this, "Your profile is in use",
+                    why + "Open a private window here instead, or minimize this desktop, close " + title
+                    + " there and come back.", "Open private", "Minimize", "Cancel");
+                if (a == 1)
+                    Minimize();
+                return a == 0 ? Use.Private : Use.No;
             }
 
-            if (!Engine.Trusted(exe)
-                && !Ask.Show(this, "Unsigned program",
-                name + (" isn't signed, so Windows can't confirm who made it. Anything you open here can see your "
-                + "other private apps."), "Open anyway", "Cancel"))
-                return;
-            // Office starts in its own safe mode, so add-ins (including AI ones) and startup macros aren't loaded.
-            string args = name.Equals("excel", StringComparison.OrdinalIgnoreCase) ? "/x /safe"
-                : name.Equals("winword", StringComparison.OrdinalIgnoreCase) ? "/safe" : "";
-            if (Drive.Carried && name.Equals("keepassxc", StringComparison.OrdinalIgnoreCase))
-            {
+            int b = Ask.Pick(this, title + " is running in the background",
+                "It has no window open, but it's using your profile on the normal desktop. End it, so your profile "
+                + "can open here?", "End it and open", "Open private", "Cancel");
+            if (b != 0)
+                return b == 1 ? Use.Private : Use.No;
+            foreach (var p in others)
                 try
                 {
-                    Directory.CreateDirectory(Drive.Data);
+                    p.Kill();
+                    p.WaitForExit(2000);
                 }
                 catch
                 {
                 }
 
-                args = "--config \"" + Path.Combine(Drive.Data, "keepassxc.ini") + "\" --localconfig \""
-                    + Path.Combine(Drive.Data, "keepassxc-local.ini") + "\"";
-            } // so it remembers nothing on this PC
+            if (Elsewhere(name).Count == 0)
+                return Use.Mine;
+            return Ask.Pick(this, "It's still running",
+                title + " started again on your normal desktop, so your profile can't open here.", "Open private",
+                "Cancel") == 0 ? Use.Private : Use.No;
+        }
+
+        bool Launch(string exe, string file, bool priv = false)
+        {
+            string name = Path.GetFileNameWithoutExtension(exe);
+            bool web = Web.Is(exe);
+            var here = Apps(false).Select(NameOf).ToList();
+            if (web && (cut & NetBlock.Internet) != 0)
+            {
+                Ask.Tell(this, "The internet is blocked here",
+                    "The browser couldn't load anything. Choose Leave, turn off \"Block the internet on the "
+                    + "private desktop\", then come back.");
+                return false;
+            }
+
+            if (!web && Process.GetProcessesByName(name).Length > 0
+                && !here.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                Ask.Tell(this, "Close it there first",
+                    name + (" is already open on your normal desktop, where it isn't protected.\n\nChoose Leave, "
+                    + "close it there, then come back."));
+                return false;
+            }
+
+            if (!Whole(exe, name))
+                return false;
+            if (!(Trust.Shielded(exe) || Trust.Signer(exe) != null)
+                && !Ask.Show(this, "Unsigned program",
+                name + (" isn't signed, so Windows can't confirm who made it. Anything you open here can see your "
+                + "other private apps."), "Open anyway", "Cancel"))
+                return false;
+            // Office starts in its own safe mode, so add-ins (including AI ones) and startup macros aren't loaded.
+            string args = name.Equals("excel", StringComparison.OrdinalIgnoreCase) ? "/x /safe"
+                : name.Equals("winword", StringComparison.OrdinalIgnoreCase) ? "/safe" : "";
+            if (name.Equals("keepassxc", StringComparison.OrdinalIgnoreCase))
+                args = Drive.KeeArgs(exe, file);
+            if (web && !here.Contains(name, StringComparer.OrdinalIgnoreCase) && Web.Forced(exe)
+                && !Ask.Show(this, "This PC adds browser extensions",
+                "A Windows policy forces extensions into " + Web.Title(exe)
+                + ", and SafeSpace can't switch those off. They may be able to read the pages you open.",
+                "Open anyway", "Cancel"))
+                return false;
+            if (web && Own && !priv && Web.CanOwn(exe))
+            {
+                var use = Freed(exe);
+                if (use == Use.No)
+                    return false;
+                priv = use == Use.Private;
+                if (!priv)
+                    args = Web.OwnArgs(exe);
+            }
+            else
+                priv = web;
+            if (priv)
+                try
+                {
+                    string own;
+                    if (!profiles.TryGetValue(exe, out own))
+                        profiles[exe] = own = Web.NewProfile(exe, Suggest);
+                    args = Web.Args(exe, own);
+                }
+                catch (Exception x)
+                {
+                    Ask.Tell(this, "Couldn't open " + name, x.Message);
+                    return false;
+                }
 
             if (file != null)
                 args = (args + " \"" + file + "\"").Trim();
             used.Add(name);
+            launched.Add(exe);
             try
             {
                 using (Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false,
                     WorkingDirectory = Path.GetDirectoryName(exe) }))
                 {
                 }
+
+                return true;
             }
             catch (Exception x)
             {
                 Ask.Tell(this, "Couldn't open " + name, x.Message);
+                return false;
             }
         }
 
@@ -1269,9 +1648,9 @@ namespace SafeSpace
         readonly List<string> opened = new List<string>();
         void Files()
         {
-            string f = FilePicker.Pick(this, Drive.Carried ? "Files on this drive" : "Open a file",
-                Drive.Carried ? Drive.Root
-                : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), n => true);
+            string f = FilePicker.Pick(this,
+                Kit.On ? "Files on " + (Drive.Carried ? "this drive" : "the kit") : "Open a file",
+                Kit.On ? Kit.Start : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), n => true);
             if (f != null)
                 OpenFile(f);
         }
@@ -1321,6 +1700,12 @@ namespace SafeSpace
             var hit = known.FirstOrDefault(k => k.Key == app);
             if (hit.Value == null && app == "KeePassXC")
                 hit = known.FirstOrDefault(k => k.Key == "KeePass");
+            if (app == "Excel" && (hit.Value != null || Kit.CanView(f)))
+            {
+                OpenBook(f, hit.Value);
+                return;
+            }
+
             if (hit.Value == null)
             {
                 Ask.Tell(this, app + " isn't on this PC",
@@ -1391,7 +1776,7 @@ namespace SafeSpace
             leaving = true;
             try
             {
-                foreach (var v in Application.OpenForms.OfType<Viewer>().ToList())
+                foreach (var v in Docs())
                     v.Close();
                 var vis = Native.Windows(true);
                 foreach (var p in Apps(true))
@@ -1471,6 +1856,25 @@ namespace SafeSpace
                         {
                             Ask.Tell(this, "Couldn't delete a file", f);
                         }
+            }
+
+            if (Web.Any)
+            {
+                // Browser helpers without a window can hold on to its files for a while.
+                foreach (var p in Room.InJob(IntPtr.Zero).Where(p => p != self))
+                    try
+                    {
+                        using (var x = Process.GetProcessById(p))
+                            x.Kill();
+                    }
+                    catch
+                    {
+                    }
+
+                if (!Web.Forget(5000))
+                    Ask.Tell(this, "Browser files not deleted yet",
+                        "The private browser's temporary files couldn't be deleted. SafeSpace tries again the next "
+                        + "time you open the private desktop.");
             }
 
             if (Drive.Carried)

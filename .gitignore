@@ -7,3 +7,7 @@ SafeSpace Data/
 *.log
 *.txt
 !rules.txt
+# Your own list for the private browser: it shows which sites you use
+bookmarks.txt
+bookmarks.html
+bookmark-icons.db*

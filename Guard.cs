@@ -152,7 +152,7 @@ namespace SafeSpace
         static void AllowDebug()
         {
             IntPtr t;
-            if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, 0x28, out t))
+            if (!OpenProcessToken(Native.Myself(), 0x28, out t))
                 return;
             try
             {
@@ -217,7 +217,72 @@ namespace SafeSpace
                 status.Write(level, text);
                 Interlocked.Exchange(ref Beat, System.Diagnostics.Stopwatch.GetTimestamp());
             }
-            while (!stop.WaitOne(EverySeconds * 1000));
+            while (!Pause(stop));
+        }
+
+        // Between two checks, only new programs are looked at, ten times a second. Otherwise one that reaches in and
+        // quits right away could slip through.
+        [DllImport("kernel32.dll", EntryPoint = "K32EnumProcesses")]
+        static extern bool EnumProcesses([Out] int[] ids, int size, out int used);
+        [DllImport("kernel32.dll")]
+        static extern bool ProcessIdToSessionId(int pid, out int session);
+        readonly int[] ids = new int[8192];
+        HashSet<int> seenIds;
+        bool Pause(WaitHandle stop)
+        {
+            for (int i = 0; i < EverySeconds * 10; i++)
+            {
+                if (stop.WaitOne(100))
+                    return true;
+                try
+                {
+                    if (Arrivals())
+                        return false;
+                }
+                catch (Exception)
+                {
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        // True when something unsigned has just started, so the full check runs at once.
+        bool Arrivals()
+        {
+            int used;
+            if (!EnumProcesses(ids, ids.Length * 4, out used))
+                return false;
+            var now = new HashSet<int>(ids.Take(used / 4));
+            var old = seenIds;
+            seenIds = now;
+            if (old == null)
+                return false;
+            bool look = false;
+            foreach (int pid in now.Where(p => p > 4 && !old.Contains(p)))
+            {
+                Alive();
+                int s;
+                string path = Native.ImagePath(pid);
+                bool admin = Native.HasAdminRights(pid);
+                if (path == null || // asked first, because it may be gone in a moment
+ !ProcessIdToSessionId(pid, out s) || s != session || pid == Helper || Same(path) || Ours(pid) || System_(path, pid))
+                    continue;
+                bool script = engine.IsScript(new Proc { Pid = pid, Path = path, Name = Name(path) });
+                if (Engine.Trusted(path) && !script)
+                    continue;
+                if (admin && !beforePaths.Contains(path))
+                    threats.Add(StartedAsAdmin(Name(path), script));
+                look = true;
+            }
+
+            return look;
+        }
+
+        static string StartedAsAdmin(string name, bool script)
+        {
+            return name + " started with admin rights" + (script ? " and can run scripts." : ". It isn't signed.");
         }
 
         // Programs with a visible window on that desktop.
@@ -305,6 +370,7 @@ namespace SafeSpace
             Modules(all.Where(p => ours.Contains(p.Pid) && p.Pid != self));
             if (!basic)
                 Handles(ours);
+            Recorders(all, ours);
             foreach (var p in all.Where(p => ours.Contains(p.Pid) && p.Pid != self && engine.IsAi(p)))
                 cautions.Add(p.Name + ", an AI helper, was started by an app on this desktop.");
             foreach (var s in Engine.Sensors())
@@ -313,7 +379,7 @@ namespace SafeSpace
                 foreach (var s in engine.AiRunning())
                     cautions.Add(Engine.ServiceTitle(s) + " is running.");
             foreach (var s in Leaks())
-                cautions.Add(s + " could not be cut off from the internet.");
+                cautions.Add(s + ".");
             if (quick)
                 cautions.Add("Your other apps are still running, because you chose the quick level.");
             if (basic)
@@ -324,7 +390,67 @@ namespace SafeSpace
             text = string.Join("\n", threats.Count > 0 ? threats : cautions);
         }
 
-        // Windows on the private desktop that weren't opened from its bar.
+        // To listen to keys or take pictures here, a program has to tie one of its threads to this desktop, even if it
+        // never shows a window.
+        [StructLayout(LayoutKind.Sequential)]
+        struct ThreadInfo
+        {
+            public int size, used, id, owner, prio, delta, flags;
+        }
+
+        [DllImport("kernel32.dll")]
+        static extern IntPtr CreateToolhelp32Snapshot(uint what, int pid);
+        [DllImport("kernel32.dll")]
+        static extern bool Thread32First(IntPtr s, ref ThreadInfo t);
+        [DllImport("kernel32.dll")]
+        static extern bool Thread32Next(IntPtr s, ref ThreadInfo t);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetThreadDesktop(int id);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern bool GetUserObjectInformation(IntPtr h, int what, System.Text.StringBuilder s, int size,
+            out int need);
+        static string NameOf(IntPtr d)
+        {
+            var s = new System.Text.StringBuilder(256);
+            int n;
+            return d != IntPtr.Zero && GetUserObjectInformation(d, 2, s, 512, out n) ? s.ToString() : null;
+        }
+
+        HashSet<int> Attached()
+        {
+            var res = new HashSet<int>();
+            string here = NameOf(desk);
+            IntPtr snap = CreateToolhelp32Snapshot(4, 0);
+            if (here == null || snap == (IntPtr)(-1))
+                return res;
+            var names = new Dictionary<IntPtr, bool>();
+            try
+            {
+                var t = new ThreadInfo();
+                t.size = Marshal.SizeOf(t);
+                for (bool more = Thread32First(snap, ref t); more; more = Thread32Next(snap, ref t))
+                {
+                    if (t.owner <= 4 || res.Contains(t.owner))
+                        continue;
+                    IntPtr d = GetThreadDesktop(t.id);
+                    if (d == IntPtr.Zero)
+                        continue;
+                    bool same;
+                    if (!names.TryGetValue(d, out same))
+                        names[d] = same = NameOf(d) == here;
+                    if (same)
+                        res.Add(t.owner);
+                }
+            }
+            finally
+            {
+                Native.CloseHandle(snap);
+            }
+
+            return res;
+        }
+
+        // Programs on the private desktop that weren't opened from its bar.
         void Windows_(HashSet<int> ours)
         {
             var pids = new HashSet<int>();
@@ -335,13 +461,17 @@ namespace SafeSpace
                 pids.Add((int)p);
                 return true;
             }, IntPtr.Zero);
+            var shown = new HashSet<int>(pids);
+            pids.UnionWith(Attached());
             foreach (var pid in pids.Where(p => p > 4 && !ours.Contains(p) && !Ours(p)))
             {
                 string path = Native.ImagePath(pid);
                 if (path == null || System_(path, pid) || Same(path))
                     continue;
                 if (Engine.Trusted(path))
-                    cautions.Add(Name(path) + " has a window on the private desktop.");
+                    cautions.Add(Name(path)
+                        + (shown.Contains(pid) ? " has a window on the private desktop."
+                        : " is connected to the private desktop."));
                 else
                     threats.Add(Name(path) + " got onto the private desktop. It isn't signed.");
             }
@@ -367,54 +497,98 @@ namespace SafeSpace
                 // restarting itself is normal
                 bool old = (before.TryGetValue(p.Pid, out t) && t == p.Start) || beforePaths.Contains(p.Path);
                 if (!old && (!Engine.Trusted(p.Path) || engine.IsScript(p)))
-                    threats.Add(p.Name + " started with admin rights"
-                        + (engine.IsScript(p) ? " and can run scripts." : ". It isn't signed."));
+                    threats.Add(StartedAsAdmin(p.Name, engine.IsScript(p)));
                 else
                     cautions.Add(p.Name + " is running as admin and could see what you do.");
             }
         }
 
         // Code loaded into the private apps from somewhere it shouldn't be.
+        // Parts that sit beside an unsigned program the user agreed to open are only mentioned. Beside the kit's own
+        // KeePassXC, everything has to be signed.
         readonly HashSet<string> fine = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // The file Windows itself says is behind a loaded part. The name a program lists can be made up, by malware or
+        // by Office, which shows its parts under a folder that isn't there.
+        [DllImport("kernel32.dll", EntryPoint = "K32GetMappedFileNameW", CharSet = CharSet.Unicode)]
+        static extern int GetMappedFileName(IntPtr p, IntPtr at, System.Text.StringBuilder s, int n);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern int QueryDosDevice(string drive, System.Text.StringBuilder s, int n);
+        static string RealFile(IntPtr p, IntPtr at)
+        {
+            var s = new System.Text.StringBuilder(2048);
+            if (p == IntPtr.Zero || GetMappedFileName(p, at, s, 2048) == 0)
+                return null;
+            string f = s.ToString();
+            foreach (var d in Environment.GetLogicalDrives())
+            {
+                var v = new System.Text.StringBuilder(1024);
+                if (QueryDosDevice(d.Substring(0, 2), v, 1024) > 0
+                    && f.StartsWith(v + "\\", StringComparison.OrdinalIgnoreCase))
+                    return d.Substring(0, 2) + f.Substring(v.Length);
+            }
+
+            return null;
+        }
+
         void Modules(IEnumerable<Proc> apps)
         {
             foreach (var p in apps)
                 try
                 {
-                    string own = Path.GetDirectoryName(p.Path) + "\\";
-                    using (var x = System.Diagnostics.Process.GetProcessById(p.Pid))
-                        // the first look at a large app checks hundreds of files
-                        foreach (System.Diagnostics.ProcessModule m in x.Modules)
-                            using (m)
-                            {
-                                Alive();
-                                string f = m.FileName;
-                                if (f.StartsWith(own, StringComparison.OrdinalIgnoreCase) || fine.Contains(f))
-                                    continue;
-                                if (f.StartsWith(winDir + "assembly\\", StringComparison.OrdinalIgnoreCase)
-                                    || Engine.Trusted(f))
+                    string main = null, own = null;
+                    IntPtr h = Native.OpenProcess(0x410, false, p.Pid);
+                    try
+                    {
+                        using (var x = System.Diagnostics.Process.GetProcessById(p.Pid))
+                            // the first look at a large app checks hundreds of files
+                            foreach (System.Diagnostics.ProcessModule m in x.Modules)
+                                using (m)
                                 {
-                                    fine.Add(f);
-                                    continue;
-                                } // .NET's own cache is never signed
+                                    Alive();
+                                    string f = RealFile(h, m.BaseAddress) ?? m.FileName;
+                                    if (main == null)
+                                    {
+                                        main = m.FileName;
+                                        own = Path.GetDirectoryName(f) + "\\";
+                                        continue;
+                                    }
 
-                                bool locked = new[]
-                                {
-                                    winDir,
-                                    Folder(Environment.SpecialFolder.ProgramFiles),
-                                    Folder(Environment.SpecialFolder.ProgramFilesX86)
-                                // only an admin could have put it there
-                                }.Any(d => f.StartsWith(d, StringComparison.OrdinalIgnoreCase));
-                                if (!locked && f.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-                                    threats.Add(Path.GetFileName(f) + " was loaded into " + p.Name
-                                        + ". It isn't signed.");
-                                else
-                                    cautions.Add(Path.GetFileName(f) + ", an unsigned part, was loaded into "
-                                        + p.Name + ".");
-                            }
+                                    if (fine.Contains(f))
+                                        continue;
+                                    bool beside = f.StartsWith(own, StringComparison.OrdinalIgnoreCase);
+                                    if (f.StartsWith(winDir + "assembly\\", StringComparison.OrdinalIgnoreCase)
+                                        || Engine.Trusted(f))
+                                    {
+                                        fine.Add(f);
+                                        continue;
+                                    } // .NET's own cache is never signed
+
+                                    bool locked = new[]
+                                    {
+                                        winDir,
+                                        Folder(Environment.SpecialFolder.ProgramFiles),
+                                        Folder(Environment.SpecialFolder.ProgramFilesX86)
+                                    // only an admin could have put it there
+                                    }.Any(d => f.StartsWith(d, StringComparison.OrdinalIgnoreCase));
+                                    if (!locked && (beside ? main.Equals(Drive.Kit, StringComparison.OrdinalIgnoreCase)
+                                        : f.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)))
+                                        threats.Add(Path.GetFileName(f) + " was loaded into " + p.Name
+                                            + ". It isn't signed.");
+                                    else
+                                        cautions.Add(Path.GetFileName(f) + ", an unsigned part, was loaded into "
+                                            + p.Name + ".");
+                                }
+                    }
+                    finally
+                    {
+                        if (h != IntPtr.Zero)
+                            Native.CloseHandle(h);
+                    }
                 }
                 catch (System.ComponentModel.Win32Exception)
                 {
+                    if (!basic && Native.ImagePath(p.Pid) != null)
+                        cautions.Add("What " + p.Name + " has loaded couldn't be checked.");
                 }
                 catch (InvalidOperationException)
                 {
@@ -422,6 +596,72 @@ namespace SafeSpace
                 catch (ArgumentException)
                 {
                 } // the app was just closing
+        }
+
+        // Windows' newer recording feature can be pointed at one window, also on another desktop, and only the app that
+        // owns a window can refuse.
+        // Recordings of the whole screen come out black (see Shade), but not those, so any program that has the feature
+        // loaded is reported.
+        [DllImport("kernel32.dll", EntryPoint = "K32EnumProcessModulesEx")]
+        static extern bool EnumProcessModulesEx(IntPtr p, [Out] IntPtr[] list, int size, out int need, int which);
+        [DllImport("kernel32.dll", EntryPoint = "K32GetModuleBaseNameW", CharSet = CharSet.Unicode)]
+        static extern int GetModuleBaseName(IntPtr p, IntPtr m, System.Text.StringBuilder s, int n);
+        readonly IntPtr[] parts = new IntPtr[4096];
+        // what was already looked at, so each round only reads new parts
+        readonly Dictionary<string, HashSet<IntPtr>> read = new Dictionary<string, HashSet<IntPtr>>();
+        bool Records(int pid, HashSet<IntPtr> old)
+        {
+            IntPtr p = Native.OpenProcess(0x410, false, pid);
+            if (p == IntPtr.Zero)
+                return false;
+            try
+            {
+                int need;
+                if (!EnumProcessModulesEx(p, parts, parts.Length * IntPtr.Size, out need, 3))
+                    return false;
+                var s = new System.Text.StringBuilder(64);
+                for (int i = 0; i < Math.Min(parts.Length, need / IntPtr.Size); i++)
+                    if (!old.Contains(parts[i]) && GetModuleBaseName(p, parts[i], s, 64) > 0)
+                    {
+                        if (s.ToString().Equals("GraphicsCapture.dll", StringComparison.OrdinalIgnoreCase))
+                            return true;
+                        old.Add(parts[i]);
+                    }
+
+                return false;
+            }
+            finally
+            {
+                Native.CloseHandle(p);
+            }
+        }
+
+        void Recorders(List<Proc> all, HashSet<int> ours)
+        {
+            var now = new HashSet<string>();
+            var spent = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var p in all.Where(p => !ours.Contains(p.Pid) && p.Path != null && !Same(p.Path)))
+            {
+                Alive();
+                string key = p.Pid + "|" + p.Start.Ticks;
+                HashSet<IntPtr> old;
+                now.Add(key);
+                if (!read.TryGetValue(key, out old) && spent.ElapsedMilliseconds > 500)
+                    continue; // the first look at everything is spread out, so it never holds up the other checks
+                if (old == null)
+                    read[key] = old = new HashSet<IntPtr>();
+                if (!Records(p.Pid, old))
+                    continue;
+                bool signed = Engine.Trusted(p.Path) && !engine.IsScript(p), known = before.ContainsKey(p.Pid);
+                if (!signed && !known)
+                    threats.Add(p.Name + " started Windows' screen recording feature. It isn't signed.");
+                else
+                    cautions.Add(p.Name + (" is using Windows' screen recording feature and could record a private "
+                        + "window. Close it to be sure."));
+            }
+
+            foreach (var k in read.Keys.Where(k => !now.Contains(k)).ToList())
+                read.Remove(k);
         }
 
         // Who holds a way into the private desktop or into the memory of its apps? This also sees programs that have
