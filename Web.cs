@@ -198,8 +198,8 @@ namespace SafeSpace
         }
 
         // ---------- bookmarks ----------
-        // bookmarks.txt beside the program: "Name | address" on each line, "[Folder]" to start a folder and "[]" to end
-        // it. Missing is fine.
+        // bookmarks.txt in the Tools folder beside the program, or right beside it: "Name | address" on each line,
+        // "[Folder]" to start a folder and "[]" to end it. Missing is fine.
         class Mark
         {
             public string Name, Url;
@@ -210,7 +210,8 @@ namespace SafeSpace
         {
             get
             {
-                return Path.Combine(Drive.Folder, "bookmarks.txt");
+                string t = Path.Combine(Drive.Folder, "Tools", "bookmarks.txt");
+                return File.Exists(t) ? t : Path.Combine(Drive.Folder, "bookmarks.txt");
             }
         }
 
@@ -515,7 +516,7 @@ namespace SafeSpace
         {
             if (!Chromium.IsMatch(Name(exe)))
                 return;
-            string from = Normal(exe), saved = Path.Combine(Drive.Folder, IconFile),
+            string from = Normal(exe), saved = Path.Combine(Path.GetDirectoryName(ListFile), IconFile),
                 to = Path.Combine(profile, "Default");
             var pages = new List<string>();
             Action<List<Mark>> walk = null;

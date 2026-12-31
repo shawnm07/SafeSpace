@@ -133,7 +133,7 @@ SafeSpace works without this file and ignores names that aren't on the PC.
 <details>
 <summary><b>Optional: bookmarks for the private browser</b></summary>
 
-Make a file named `bookmarks.txt` beside `SafeSpace.exe`:
+Make a file named `bookmarks.txt` beside `SafeSpace.exe`, or in a `Tools` folder there:
 
 ```text
 Example site | https://example.com
@@ -208,7 +208,7 @@ It's written in C# for the .NET Framework that comes with Windows, with no other
 - It only reads a document if you open it in a built-in viewer.
 - The private browser's temporary profile is deleted when you leave. If you have a `bookmarks.txt`, SafeSpace copies those sites' icons from your browser. It only reads your browsing history if you turn on suggestions.
 - It saves your choices and, while safe mode is on, a list of the apps it closed. That list is encrypted for your Windows account, stays on the PC and is deleted when safe mode turns off.
-- Your choices stay on the PC too, or in a `SafeSpace Data` folder when it runs from another drive. The bookmark icons are kept in `bookmark-icons.db` beside the program.
+- Your choices stay on the PC too, or in a `SafeSpace Data` folder when it runs from another drive. The bookmark icons are kept in `bookmark-icons.db` beside your `bookmarks.txt`.
 
 ## License
 
