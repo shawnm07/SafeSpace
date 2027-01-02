@@ -902,6 +902,59 @@ namespace SafeSpace
                 : "^Microsoft Corporation$";
         }
 
+        // PowerShell, because every Windows PC has it. Its history isn't saved, and it only loads what programs without
+        // admin rights can't change.
+        public static readonly string Shell = Path.Combine(Environment.SystemDirectory,
+            @"WindowsPowerShell\v1.0\powershell.exe");
+        const string ShellArgs = "-NoLogo -NoProfile -NoExit -Command \"try { $Host.UI.RawUI.WindowTitle = 'Terminal' "
+            + "} catch { }; Set-PSReadLineOption -HistorySaveStyle SaveNothing; Write-Host 'Private terminal. Your commands "
+            + "are not saved. If a command opens a new window, it can appear on your normal desktop.'\"";
+        static bool IsConsole(string exe)
+        {
+            try
+            {
+                using (var r = new BinaryReader(new FileStream(exe, FileMode.Open, FileAccess.Read,
+                    FileShare.Read | FileShare.Delete)))
+                {
+                    r.BaseStream.Position = 60;
+                    r.BaseStream.Position = r.ReadInt32() + 92;
+                    return r.ReadUInt16() == 3;
+                }
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return false;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+        }
+
+        // Windows can hand a new console to the default terminal app, which could open it on the normal desktop. Its own
+        // console window stays here.
+        public static ProcessStartInfo How(string exe, string args)
+        {
+            if (!IsConsole(exe))
+                return new ProcessStartInfo(exe, args) { UseShellExecute = false,
+                    WorkingDirectory = Path.GetDirectoryName(exe) };
+            bool shell = string.Equals(exe, Shell, StringComparison.OrdinalIgnoreCase);
+            var i = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "conhost.exe"),
+                ("\"" + exe + "\" " + (shell ? ShellArgs : args)).Trim()) { UseShellExecute = false,
+                WorkingDirectory = shell ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+                    : Path.GetDirectoryName(exe) };
+            // in this order PowerShell doesn't add the user's own folder
+            if (shell)
+                i.EnvironmentVariables["PSModulePath"] = Path.Combine(Path.GetDirectoryName(Shell), "Modules") + ";"
+                    + Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    @"WindowsPowerShell\Modules");
+            return i;
+        }
+
         public static List<KeyValuePair<string, string>> KnownApps()
         {
             var res = new List<KeyValuePair<string, string>>();
@@ -931,6 +984,7 @@ namespace SafeSpace
                 Path.Combine(pf, @"1Password\app\8\1Password.exe") });
             add("Excel", new[] { reg("excel.exe") });
             add("Word", new[] { reg("winword.exe") });
+            add("Terminal", new[] { Shell });
             return res;
         }
     }
@@ -1564,7 +1618,8 @@ namespace SafeSpace
                 return false;
             }
 
-            if (!web && Process.GetProcessesByName(name).Length > 0
+            if (!web && !string.Equals(exe, Room.Shell, StringComparison.OrdinalIgnoreCase)
+                && Process.GetProcessesByName(name).Length > 0
                 && !here.Contains(name, StringComparer.OrdinalIgnoreCase))
             {
                 Ask.Tell(this, "Close it there first",
@@ -1622,8 +1677,7 @@ namespace SafeSpace
             launched.Add(exe);
             try
             {
-                using (Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false,
-                    WorkingDirectory = Path.GetDirectoryName(exe) }))
+                using (Process.Start(Room.How(exe, args)))
                 {
                 }
 

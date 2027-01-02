@@ -91,6 +91,7 @@ The private browser starts empty, without extensions, sync or saved passwords. T
 - **It can be wrong.** It sorts programs by name, publisher and behavior, so it can miss a bad one or stop a good one.
 - **It's weaker without admin permission.** A program can reach the private desktop and take pictures for a few seconds before the live check catches it, and traffic can't be blocked.
 - **Ordinary programs can still close your private apps,** which could lose unsaved work.
+- **New windows from the terminal.** The bar has a PowerShell terminal without admin rights that doesn't save your commands. If a command opens its own new window, that window can appear on your normal desktop.
 - **Traffic blocks have side effects.** A blocked app is also offline on your normal desktop, and virtual machines may have their own connection.
 - **It doesn't encrypt anything.** Use BitLocker or similar for that.
 - **A keyboard with a recorder in it,** or a camera pointed at your screen, sees everything.
