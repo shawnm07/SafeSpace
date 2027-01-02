@@ -907,8 +907,8 @@ namespace SafeSpace
         public static readonly string Shell = Path.Combine(Environment.SystemDirectory,
             @"WindowsPowerShell\v1.0\powershell.exe");
         const string ShellArgs = "-NoLogo -NoProfile -NoExit -Command \"try { $Host.UI.RawUI.WindowTitle = 'Terminal' "
-            + "} catch { }; Set-PSReadLineOption -HistorySaveStyle SaveNothing; Write-Host 'Private terminal. Your commands "
-            + "are not saved. If a command opens a new window, it can appear on your normal desktop.'\"";
+            + "} catch { }; Set-PSReadLineOption -HistorySaveStyle SaveNothing; Write-Host 'Private terminal. "
+            + "Your commands are not saved. If a command opens a new window, it can appear on your normal desktop.'\"";
         static bool IsConsole(string exe)
         {
             try
@@ -935,8 +935,8 @@ namespace SafeSpace
             }
         }
 
-        // Windows can hand a new console to the default terminal app, which could open it on the normal desktop. Its own
-        // console window stays here.
+        // Windows can hand a new console to the default terminal app, which could open it on the normal desktop. Its
+        // own console window stays here.
         public static ProcessStartInfo How(string exe, string args)
         {
             if (!IsConsole(exe))
